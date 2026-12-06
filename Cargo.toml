@@ -1,5 +1,6 @@
 [workspace]
 members = ["actor", "tokio", "serviceless", "macros", "jsonrpc/core", "jsonrpc/server"]
+exclude = ["examples/dynamic-tokio-runtime"]
 resolver = "2"
 
 [workspace.package]

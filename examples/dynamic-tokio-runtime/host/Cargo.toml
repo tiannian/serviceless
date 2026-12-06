@@ -1,0 +1,13 @@
+[package]
+name = "host"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "runtime-host"
+path = "src/main.rs"
+
+[dependencies]
+tokio.workspace = true
+libloading = "0.8"
