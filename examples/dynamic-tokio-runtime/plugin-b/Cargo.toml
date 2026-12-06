@@ -9,3 +9,4 @@ crate-type = ["cdylib"]
 
 [dependencies]
 tokio.workspace = true
+runtime-example-api.workspace = true

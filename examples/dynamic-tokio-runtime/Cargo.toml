@@ -1,6 +1,7 @@
 [workspace]
-members = ["host", "plugin-a", "plugin-b"]
+members = ["api", "host", "plugin-a", "plugin-b"]
 resolver = "2"
 
 [workspace.dependencies]
 tokio = { version = "=1.53.1", features = ["rt-multi-thread", "time"] }
+runtime-example-api = { path = "api" }

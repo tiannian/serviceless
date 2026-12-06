@@ -11,3 +11,4 @@ path = "src/main.rs"
 [dependencies]
 tokio.workspace = true
 libloading = "0.8"
+runtime-example-api.workspace = true
