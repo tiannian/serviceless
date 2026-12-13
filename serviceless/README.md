@@ -160,7 +160,7 @@ commit with exclusive access to the service, just like a handler.
 
 ```rust
 use async_trait::async_trait;
-use serviceless::{service, Context, Handler, Message, Service};
+use serviceless::{service, Commit, Context, Handler, Message, Service};
 
 struct Totals { pending: usize, total: u64 }
 #[service]
@@ -173,23 +173,22 @@ impl Message for AddLater { type Result = (); }
 impl Handler<AddLater> for Totals {
     async fn handle(&mut self, AddLater(value, reply): AddLater, ctx: &mut Context<Self>) {
         self.pending += 1;
-        ctx.spawn_with_commit(
-            async move {
-                tokio::task::yield_now().await;
-                value
-            },
-            move |service, ctx, result| {
+        ctx.spawn_commit(async move {
+            tokio::task::yield_now().await;
+
+            let commit: Commit<Self> = Box::new(move |service, ctx| {
                 let addr = ctx.addr();
                 Box::pin(async move {
                     service.pending -= 1;
-                    service.total += result;
+                    service.total += value;
                     let _ = reply.send(service.total);
                     if service.pending == 0 {
                         addr.close_service();
                     }
                 })
-            },
-        );
+            });
+            commit
+        });
     }
 }
 
@@ -205,10 +204,12 @@ async fn main() {
 }
 ```
 
-Use `ctx.spawn_commit(async move { ... })` when the task constructs a boxed
-`Commit<Self>` directly. Both methods return a runtime task handle. Completion
-order can differ from submission order. A cancelled or panicked task produces
-no commit. Return a `Result` to handle execution errors in the commit.
+`ctx.spawn_commit()` runs the task concurrently. The task returns a boxed
+`Commit<Self>` that the service loop runs when it collects the result.
+As a shorthand, `ctx.spawn_with_commit(task, callback)` passes the task's
+output to the callback. Both methods return a runtime task handle.
+Tasks can finish out of order. A cancelled or panicked task produces no
+commit. To handle execution errors, capture the `Result` in the commit.
 
 The callback receives `&Context<Self>` only while constructing the future.
 Call `ctx.addr()` or `ctx.publish_handle()` before `async move` and move the
@@ -220,7 +221,7 @@ Call `ctx.spawn()`, `ctx.spawn_blocking()`, `ctx.spawn_commit()` or
 `ctx.spawn(task)`. Use `ctx.pending_tasks()` for the count and compare it
 with zero to check for an empty task set. The gauge includes commit producers.
 Only the service loop joins tasks, so callers cannot accidentally discard commits.
-Replace manual joins with `spawn_with_commit` to process a result on the service.
+Replace manual joins with `ctx.spawn_commit()` to process a result on the service.
 Commits do not increment message counters.
 
 On stop, the loop stops dispatching mail, awaits `stopped`, releases queued
