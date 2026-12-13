@@ -151,3 +151,51 @@ On Unix, `serve_unix` serves HTTP and WebSocket over a Unix socket, while `serve
 serves newline-delimited JSON-RPC directly on the socket. `serve_stdio` uses the same one-JSON-
 document-per-line framing on stdin and stdout. These functions run until the listener or input
 closes; the caller owns shutdown and Unix socket path cleanup.
+
+## Prepare, execute and commit
+
+The task loads a value while the service keeps handling messages.
+The service loop then runs the commit to update `service.value`.
+
+```rust
+use serviceless::{commit, service, Context, Service};
+
+struct Cache { value: u64 }
+#[service]
+impl Service for Cache {}
+
+async fn load_value() -> u64 { 42 }
+
+fn refresh(ctx: &mut Context<Cache>) {
+    ctx.spawn_commit(async {
+        let value = load_value().await;
+        commit(move |service: &mut Cache, _| {
+            Box::pin(async move { service.value = value })
+        })
+    });
+}
+```
+
+As a shorthand, `ctx.spawn_with_commit(task, callback)` passes the task's
+output to the callback. Both methods return a runtime task handle.
+Tasks can finish out of order. A cancelled or panicked task produces no
+commit. To handle execution errors, capture the `Result` in the commit.
+
+The callback receives `&Context<Self>` only while constructing the future.
+Call `ctx.addr()` or `ctx.publish_handle()` before `async move` and move the
+owned handles into the future. Only the service borrow can enter the future.
+The shared context reference cannot spawn managed tasks. Awaiting a reply from the same service inside
+a commit or handler can deadlock the loop. All managed tasks share one runtime spawner.
+Call `ctx.spawn()`, `ctx.spawn_blocking()`, `ctx.spawn_commit()` or
+`ctx.spawn_with_commit()` directly. Migrate `ctx.spawner().spawn(task)` to
+`ctx.spawn(task)`. Use `ctx.pending_tasks()` for the count and compare it
+with zero to check for an empty task set. The gauge includes commit producers.
+Only the service loop joins tasks, so callers cannot accidentally discard commits.
+Replace manual joins with `ctx.spawn_commit()` to process a result on the service.
+Commits do not increment message counters.
+
+On stop, the loop stops dispatching mail, awaits `stopped`, releases queued
+requests, and drains all managed tasks, including work added by the hook.
+Successful commits can therefore run after `stopped`. Use the hook to signal
+workers to finish. Waiting there for a pending commit would block shutdown.
+The run future completes only once all tasks and commits finish.
