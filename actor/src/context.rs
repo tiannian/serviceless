@@ -88,7 +88,7 @@ impl Metrics {
 /// ```
 ///
 /// ```compile_fail
-/// use serviceless_actor::{Commit, RuntimedService};
+/// use serviceless_actor::{Commit, RuntimedService, ServiceSpawner};
 /// fn nested<S: RuntimedService>() -> Commit<S> {
 ///     Box::new(|_, ctx| {
 ///         ctx.spawner().spawn(async {});
@@ -102,40 +102,6 @@ pub type Commit<S> =
 type Tasks<S> = <<S as RuntimedService>::Runtime as Runtime>::Spawner<Option<Commit<S>>>;
 type Handle<S> = <Tasks<S> as Spawner<Option<Commit<S>>>>::TaskHandle;
 
-/// Access to managed tasks. Only the service loop can consume task results.
-///
-/// ```compile_fail
-/// use serviceless_actor::{Context, RuntimedService, runtime::Spawner};
-/// fn take_result<S: RuntimedService>(ctx: &mut Context<S>) {
-///     ctx.spawner().try_join_next();
-/// }
-/// ```
-pub struct ContextSpawner<S: RuntimedService> {
-    inner: Tasks<S>,
-}
-
-impl<S: RuntimedService> ContextSpawner<S> {
-    /// Number of managed tasks awaiting collection, including commit producers.
-    pub fn len(&self) -> usize {
-        self.inner.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.inner.is_empty()
-    }
-
-    pub fn spawn<F: Future<Output = ()> + Send + 'static>(&mut self, task: F) -> Handle<S> {
-        self.inner.spawn(task.map(|()| None))
-    }
-
-    pub fn spawn_blocking<F: FnOnce() + Send + 'static>(&mut self, task: F) -> Handle<S> {
-        self.inner.spawn_blocking(move || {
-            task();
-            None
-        })
-    }
-}
-
 type Inbox<S> = Select<
     <<S as RuntimedService>::Runtime as Runtime>::UnboundedReceiver<Envelope<S>>,
     <S as RuntimedService>::Stream,
@@ -148,7 +114,7 @@ where
 {
     sender: <S::Runtime as Runtime>::UnboundedSender<Envelope<S>>,
     receiver: Option<Inbox<S>>,
-    tasks: ContextSpawner<S>,
+    tasks: Tasks<S>,
     metrics: Metrics,
 
     stopped: bool,
@@ -183,9 +149,7 @@ where
         let ctx: Context<S> = Self {
             sender,
             receiver: Some(select(receiver, stream)),
-            tasks: ContextSpawner {
-                inner: S::Runtime::spawner(),
-            },
+            tasks: S::Runtime::spawner(),
             metrics: Metrics::new(),
             stopped: false,
         };
@@ -236,37 +200,12 @@ where
         stream
     }
 
-    /// Execute concurrently and apply the result on the service loop.
-    /// Awaiting inside the commit delays subsequent handlers and commits.
-    pub fn spawn_with_commit<F, T, C>(&mut self, task: F, commit: C) -> Handle<S>
-    where
-        F: Future<Output = T> + Send + 'static,
-        T: Send + 'static,
-        C: for<'a, 'b> FnOnce(&'a mut S, &'b Context<S>, T) -> BoxFuture<'a, ()> + Send + 'static,
-    {
-        self.spawn_commit(async move {
-            let result = task.await;
-            let update: Commit<S> = Box::new(move |service, ctx| commit(service, ctx, result));
-            update
-        })
-    }
-
-    /// Spawn a task that constructs its own commit. Failed joins yield no update.
-    pub fn spawn_commit<F>(&mut self, task: F) -> Handle<S>
-    where
-        F: Future<Output = Commit<S>> + Send + 'static,
-    {
-        let handle = self.tasks.inner.spawn(task.map(Some));
-        self.update_pending();
-        handle
-    }
-
     fn update_pending(&self) {
         self.metrics.pending_tasks.set(self.tasks.len() as i64);
     }
 
-    /// Spawn ordinary work in the same task set as commit producers.
-    pub fn spawner(&mut self) -> &mut ContextSpawner<S> {
+    /// Import [`crate::ServiceSpawner`] to schedule managed tasks. Only the loop joins them.
+    pub fn spawner(&mut self) -> &mut impl crate::ServiceSpawner<S, TaskHandle = Handle<S>> {
         &mut self.tasks
     }
 
@@ -300,7 +239,7 @@ where
             this.update_pending();
             while !this.stopped {
                 // Collect one completion before giving ready mail priority.
-                if let Some(result) = this.tasks.inner.try_join_next() {
+                if let Some(result) = this.tasks.try_join_next() {
                     this.update_pending();
                     if let Ok(Some(commit)) = result {
                         commit(&mut service, &this).await;
@@ -313,7 +252,7 @@ where
                     Either::Left(inbox.next().await)
                 } else {
                     let mail = inbox.next().fuse();
-                    let task = this.tasks.inner.join_next().fuse();
+                    let task = this.tasks.join_next().fuse();
                     futures_util::pin_mut!(mail, task);
                     futures_util::select_biased! {
                         envelope = mail => Either::Left(envelope),
@@ -359,7 +298,7 @@ where
             // Release unanswered calls before waiting for tasks that may await them.
             drop(this.receiver.take());
             this.metrics.pending_messages.set(0);
-            while let Some(result) = this.tasks.inner.join_next().await {
+            while let Some(result) = this.tasks.join_next().await {
                 this.update_pending();
                 if let Ok(Some(commit)) = result {
                     commit(&mut service, &this).await;

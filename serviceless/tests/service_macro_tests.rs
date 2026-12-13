@@ -1,6 +1,6 @@
 use serviceless::{
     runtime::Runtime, service, Context, EmptyStream, Envelope, Message, Metadata, RoutedTopic,
-    RuntimedTopicEndpoint, Service, TokioRuntime, Topic, TopicRoutes,
+    RuntimedTopicEndpoint, Service, ServiceSpawner, TokioRuntime, Topic, TopicRoutes,
 };
 use std::marker::PhantomData;
 
@@ -139,13 +139,14 @@ fn derived_message_topic_and_route_keep_explicit_storage() {
 async fn commits_use_selected_runtime() {
     let mut ctx = Context::new(&ConfiguredService);
     let (tx, rx) = tokio::sync::oneshot::channel();
-    ctx.spawn_with_commit(async { 42 }, move |_, ctx, result| {
-        let addr = ctx.addr();
-        Box::pin(async move {
-            tx.send(result).unwrap();
-            addr.close_service();
-        })
-    });
+    ctx.spawner()
+        .spawn_with_commit(async { 42 }, move |_, ctx, result| {
+            let addr = ctx.addr();
+            Box::pin(async move {
+                tx.send(result).unwrap();
+                addr.close_service();
+            })
+        });
     let (_, run) = ctx.run(ConfiguredService);
     tokio::time::timeout(std::time::Duration::from_secs(5), run)
         .await

@@ -6,6 +6,9 @@ pub mod runtime;
 mod service;
 pub use service::*;
 
+mod service_spawner;
+pub use service_spawner::*;
+
 mod context;
 pub use context::*;
 
