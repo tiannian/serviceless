@@ -154,58 +154,29 @@ closes; the caller owns shutdown and Unix socket path cleanup.
 
 ## Prepare, execute and commit
 
-Prepare work in a handler while it has exclusive access to the service. Move owned
-inputs into the task so the mailbox can keep running. The service loop awaits each
-commit with exclusive access to the service, just like a handler.
+The task loads a value while the service keeps handling messages.
+The service loop then runs the commit to update `service.value`.
 
 ```rust
-use async_trait::async_trait;
-use serviceless::{service, Commit, Context, Handler, Message, Service};
+use serviceless::{service, Commit, Context, Service};
 
-struct Totals { pending: usize, total: u64 }
+struct Cache { value: u64 }
 #[service]
-impl Service for Totals {}
+impl Service for Cache {}
 
-struct AddLater(u64, tokio::sync::oneshot::Sender<u64>);
-impl Message for AddLater { type Result = (); }
+async fn load_value() -> u64 { 42 }
 
-#[async_trait]
-impl Handler<AddLater> for Totals {
-    async fn handle(&mut self, AddLater(value, reply): AddLater, ctx: &mut Context<Self>) {
-        self.pending += 1;
-        ctx.spawn_commit(async move {
-            tokio::task::yield_now().await;
-
-            let commit: Commit<Self> = Box::new(move |service, ctx| {
-                let addr = ctx.addr();
-                Box::pin(async move {
-                    service.pending -= 1;
-                    service.total += value;
-                    let _ = reply.send(service.total);
-                    if service.pending == 0 {
-                        addr.close_service();
-                    }
-                })
-            });
-            commit
+fn refresh(ctx: &mut Context<Cache>) {
+    ctx.spawn_commit(async {
+        let value = load_value().await;
+        let commit: Commit<Cache> = Box::new(move |service, _| {
+            Box::pin(async move { service.value = value })
         });
-    }
-}
-
-#[tokio::main]
-async fn main() {
-    let service = Totals { pending: 0, total: 0 };
-    let (addr, run) = Context::new(&service).run(service);
-    let task = tokio::spawn(run);
-    let (reply, result) = tokio::sync::oneshot::channel();
-    addr.send(AddLater(42, reply)).unwrap();
-    assert_eq!(result.await.unwrap(), 42);
-    task.await.unwrap();
+        commit
+    });
 }
 ```
 
-`ctx.spawn_commit()` runs the task concurrently. The task returns a boxed
-`Commit<Self>` that the service loop runs when it collects the result.
 As a shorthand, `ctx.spawn_with_commit(task, callback)` passes the task's
 output to the callback. Both methods return a runtime task handle.
 Tasks can finish out of order. A cancelled or panicked task produces no
