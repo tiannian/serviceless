@@ -29,8 +29,7 @@ pub trait Spawner<T>: Send {
     /// Non-blocking poll: returns the next completed task's result if one is
     /// already ready, otherwise returns `None` immediately without awaiting.
     ///
-    /// Used by the actor run loop to batch-drain completed tasks before
-    /// awaiting new events, preventing a busy loop when many tasks pile up.
+    /// The actor loop bounds polling to give ready messages a turn.
     fn try_join_next(&mut self) -> Option<Result<T, Self::Error>>;
 }
 

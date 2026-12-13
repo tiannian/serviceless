@@ -134,3 +134,20 @@ fn derived_message_topic_and_route_keep_explicit_storage() {
     let _: &mut RuntimedTopicEndpoint<NumberTopic, SelectedRuntime> =
         NumberTopic::endpoint(&mut service);
 }
+
+#[tokio::test]
+async fn commits_use_selected_runtime() {
+    let mut ctx = Context::new(&ConfiguredService);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    ctx.spawn_with_commit(async { 42 }, move |_, view, result| {
+        Box::pin(async move {
+            tx.send(result).unwrap();
+            view.addr().close_service();
+        })
+    });
+    let (_, run) = ctx.run(ConfiguredService);
+    tokio::time::timeout(std::time::Duration::from_secs(5), run)
+        .await
+        .unwrap();
+    assert_eq!(rx.await.unwrap(), 42);
+}

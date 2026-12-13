@@ -151,3 +151,68 @@ On Unix, `serve_unix` serves HTTP and WebSocket over a Unix socket, while `serve
 serves newline-delimited JSON-RPC directly on the socket. `serve_stdio` uses the same one-JSON-
 document-per-line framing on stdin and stdout. These functions run until the listener or input
 closes; the caller owns shutdown and Unix socket path cleanup.
+
+## Prepare, execute and commit
+
+Prepare work in a handler while it has exclusive access to the service. Move owned
+inputs into the task so the mailbox can keep running. The service loop awaits each
+commit with exclusive access to the service, just like a handler.
+
+```rust
+use async_trait::async_trait;
+use serviceless::{service, Context, Handler, Message, Service};
+
+struct Totals { pending: usize, total: u64 }
+#[service]
+impl Service for Totals {}
+
+struct AddLater(u64, tokio::sync::oneshot::Sender<u64>);
+impl Message for AddLater { type Result = (); }
+
+#[async_trait]
+impl Handler<AddLater> for Totals {
+    async fn handle(&mut self, AddLater(value, reply): AddLater, ctx: &mut Context<Self>) {
+        self.pending += 1;
+        ctx.spawn_with_commit(
+            async move {
+                tokio::task::yield_now().await;
+                value
+            },
+            move |service, _view, result| Box::pin(async move {
+                service.pending -= 1;
+                service.total += result;
+                let _ = reply.send(service.total);
+            }),
+        );
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    let service = Totals { pending: 0, total: 0 };
+    let (addr, run) = Context::new(&service).run(service);
+    let task = tokio::spawn(run);
+    let (reply, result) = tokio::sync::oneshot::channel();
+    addr.send(AddLater(42, reply)).unwrap();
+    assert_eq!(result.await.unwrap(), 42);
+    addr.close_service();
+    task.await.unwrap();
+}
+```
+
+Use `ctx.spawn_commit(async move { ... })` when the task constructs a boxed
+`Commit<Self>` directly. Both methods return a runtime task handle. Completion
+order can differ from submission order. A cancelled or panicked task produces
+no commit. Return a `Result` to handle execution errors in the commit.
+
+The read-only `&CommitContext<Self>` exposes `addr()` and `publish_handle()`.
+It cannot spawn managed tasks. Awaiting a reply from the same service inside
+a commit or handler can deadlock the loop. Ordinary tasks remain independently
+joinable via `ctx.spawner()`. The pending task gauge covers both sets of tasks.
+Commits do not increment message counters.
+
+On stop, the loop stops dispatching mail, awaits `stopped`, releases queued
+requests, and drains all managed tasks, including work added by the hook.
+Successful commits can therefore run after `stopped`. Use the hook to signal
+workers to finish. Waiting there for a pending commit would block shutdown.
+The run future completes only once all tasks and commits finish.
