@@ -19,15 +19,6 @@ use crate::{
     Envelope, Error, RoutedTopic, RuntimedService, ServiceAddress, Topic,
 };
 
-// Empty spawners return immediately, which would spin the event loop.
-async fn join_nonempty<T, E>(tasks: &mut impl Spawner<T, Error = E>) -> Option<T> {
-    if tasks.is_empty() {
-        std::future::pending().await
-    } else {
-        tasks.join_next().await.and_then(Result::ok)
-    }
-}
-
 struct Metrics {
     pub pending_tasks: Gauge,
 
@@ -89,7 +80,42 @@ impl Metrics {
 pub type Commit<S> =
     Box<dyn for<'a> FnOnce(&'a mut S, &'a CommitContext<S>) -> BoxFuture<'a, ()> + Send + 'static>;
 
-type CommitSpawner<S> = <<S as RuntimedService>::Runtime as Runtime>::Spawner<Commit<S>>;
+type Tasks<S> = <<S as RuntimedService>::Runtime as Runtime>::Spawner<Option<Commit<S>>>;
+type Handle<S> = <Tasks<S> as Spawner<Option<Commit<S>>>>::TaskHandle;
+
+/// Access to managed tasks. Only the service loop can consume task results.
+///
+/// ```compile_fail
+/// use serviceless_actor::{Context, RuntimedService, runtime::Spawner};
+/// fn take_result<S: RuntimedService>(ctx: &mut Context<S>) {
+///     ctx.spawner().try_join_next();
+/// }
+/// ```
+pub struct ContextSpawner<S: RuntimedService> {
+    inner: Tasks<S>,
+}
+
+impl<S: RuntimedService> ContextSpawner<S> {
+    /// Number of managed tasks awaiting collection, including commit producers.
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+
+    pub fn spawn<F: Future<Output = ()> + Send + 'static>(&mut self, task: F) -> Handle<S> {
+        self.inner.spawn(task.map(|()| None))
+    }
+
+    pub fn spawn_blocking<F: FnOnce() + Send + 'static>(&mut self, task: F) -> Handle<S> {
+        self.inner.spawn_blocking(move || {
+            task();
+            None
+        })
+    }
+}
 
 /// Read-only capabilities available during a commit. Only the sender needs to be
 /// Sync, so the view can cross an await even with a non-Sync service stream.
@@ -125,9 +151,7 @@ where
 {
     sender: <S::Runtime as Runtime>::UnboundedSender<Envelope<S>>,
     receiver: Select<<S::Runtime as Runtime>::UnboundedReceiver<Envelope<S>>, S::Stream>,
-    tasks: <S::Runtime as Runtime>::Spawner<()>,
-    commits: CommitSpawner<S>,
-
+    tasks: ContextSpawner<S>,
     metrics: Metrics,
 
     stopped: bool,
@@ -162,9 +186,9 @@ where
         let ctx: Context<S> = Self {
             sender,
             receiver: select(receiver, stream),
-            tasks: <S::Runtime as Runtime>::spawner(),
-            commits: <S::Runtime as Runtime>::spawner(),
-
+            tasks: ContextSpawner {
+                inner: S::Runtime::spawner(),
+            },
             metrics: Metrics::new(),
             stopped: false,
         };
@@ -217,11 +241,7 @@ where
 
     /// Execute concurrently and apply the result on the service loop.
     /// Awaiting inside the commit delays subsequent handlers and commits.
-    pub fn spawn_with_commit<F, T, C>(
-        &mut self,
-        task: F,
-        commit: C,
-    ) -> <CommitSpawner<S> as Spawner<Commit<S>>>::TaskHandle
+    pub fn spawn_with_commit<F, T, C>(&mut self, task: F, commit: C) -> Handle<S>
     where
         F: Future<Output = T> + Send + 'static,
         T: Send + 'static,
@@ -235,26 +255,21 @@ where
     }
 
     /// Spawn a task that constructs its own commit. Failed joins yield no update.
-    pub fn spawn_commit<F>(
-        &mut self,
-        task: F,
-    ) -> <CommitSpawner<S> as Spawner<Commit<S>>>::TaskHandle
+    pub fn spawn_commit<F>(&mut self, task: F) -> Handle<S>
     where
         F: Future<Output = Commit<S>> + Send + 'static,
     {
-        let handle = self.commits.spawn(task);
+        let handle = self.tasks.inner.spawn(task.map(Some));
         self.update_pending();
         handle
     }
 
     fn update_pending(&self) {
-        self.metrics
-            .pending_tasks
-            .set((self.tasks.len() + self.commits.len()) as i64);
+        self.metrics.pending_tasks.set(self.tasks.len() as i64);
     }
 
-    /// Ordinary tasks only. Joining here cannot consume a pending commit.
-    pub fn spawner(&mut self) -> &mut <S::Runtime as Runtime>::Spawner<()> {
+    /// Spawn ordinary work in the same task set as commit producers.
+    pub fn spawner(&mut self) -> &mut ContextSpawner<S> {
         &mut self.tasks
     }
 
@@ -291,28 +306,24 @@ where
             };
             this.update_pending();
             while !this.stopped {
-                // Reap at most one of each kind before giving ready mail priority.
-                // This bounds work in both directions even under sustained load.
-                if this.tasks.try_join_next().is_some() {
+                // Collect one completion before giving ready mail priority.
+                if let Some(result) = this.tasks.inner.try_join_next() {
                     this.update_pending();
-                }
-                if let Some(result) = this.commits.try_join_next() {
-                    this.update_pending();
-                    if let Ok(commit) = result {
+                    if let Ok(Some(commit)) = result {
                         commit(&mut service, &view).await;
                     }
                 }
 
                 trace!(target: "serviceless", "looping once begin");
-                let event = {
+                let event = if this.tasks.is_empty() {
+                    Either::Left(this.receiver.next().await)
+                } else {
                     let mail = this.receiver.next().fuse();
-                    let task = join_nonempty(&mut this.tasks).fuse();
-                    let update = join_nonempty(&mut this.commits).fuse();
-                    futures_util::pin_mut!(mail, task, update);
+                    let task = this.tasks.inner.join_next().fuse();
+                    futures_util::pin_mut!(mail, task);
                     futures_util::select_biased! {
                         envelope = mail => Either::Left(envelope),
-                        result = update => Either::Right(result),
-                        _ = task => Either::Right(None),
+                        result = task => Either::Right(result),
                     }
                 };
 
@@ -337,9 +348,9 @@ where
                         this.metrics.processed_messages.inc();
                     }
                     Either::Left(None) => break,
-                    Either::Right(commit) => {
+                    Either::Right(result) => {
                         this.update_pending();
-                        if let Some(commit) = commit {
+                        if let Some(Ok(Some(commit))) = result {
                             commit(&mut service, &view).await;
                         }
                     }
@@ -354,16 +365,11 @@ where
             // Release unanswered calls before waiting for tasks that may await them.
             drop(this.receiver);
             this.metrics.pending_messages.set(0);
-            while let Some(result) = this.commits.join_next().await {
-                this.metrics
-                    .pending_tasks
-                    .set((this.tasks.len() + this.commits.len()) as i64);
-                if let Ok(commit) = result {
+            while let Some(result) = this.tasks.inner.join_next().await {
+                this.metrics.pending_tasks.set(this.tasks.len() as i64);
+                if let Ok(Some(commit)) = result {
                     commit(&mut service, &view).await;
                 }
-            }
-            while this.tasks.join_next().await.is_some() {
-                this.metrics.pending_tasks.set(this.tasks.len() as i64);
             }
         };
 

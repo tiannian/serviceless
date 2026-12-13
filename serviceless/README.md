@@ -207,8 +207,11 @@ no commit. Return a `Result` to handle execution errors in the commit.
 
 The read-only `&CommitContext<Self>` exposes `addr()` and `publish_handle()`.
 It cannot spawn managed tasks. Awaiting a reply from the same service inside
-a commit or handler can deadlock the loop. Ordinary tasks remain independently
-joinable via `ctx.spawner()`. The pending task gauge covers both sets of tasks.
+a commit or handler can deadlock the loop. All managed tasks share one runtime spawner.
+`ctx.spawner()` returns `&mut ContextSpawner<Self>` with `spawn`, `spawn_blocking`,
+`len` and `is_empty`. The count and pending task gauge include commit producers.
+Only the service loop joins tasks, so callers cannot accidentally discard commits.
+Replace manual joins with `spawn_with_commit` to process a result on the service.
 Commits do not increment message counters.
 
 On stop, the loop stops dispatching mail, awaits `stopped`, releases queued

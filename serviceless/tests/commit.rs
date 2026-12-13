@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use serviceless::{
-    runtime::{OneshotReceiver, Spawner, TaskHandle},
+    runtime::{OneshotReceiver, TaskHandle},
     Commit, Context, Envelope, Handler, Message, Metadata, Service, TokioRuntime,
 };
 use std::{cell::Cell, time::Duration};
@@ -103,7 +103,8 @@ async fn ready_commits_share_turns_with_mail() {
             }
         }
         ctx.spawner().spawn(async {});
-        ctx.spawner().join_next().await.unwrap().unwrap();
+        ctx.spawner().spawn_blocking(|| {});
+        assert_eq!(ctx.spawner().len(), 14);
         let (addr, run) = ctx.run(service);
         let read = addr.call(Read);
         tokio::pin!(read);
@@ -138,7 +139,7 @@ impl Service for Shutdown {
 }
 
 #[tokio::test]
-async fn shutdown_releases_queued_calls_and_drains_both_spawners() {
+async fn shutdown_releases_queued_calls_and_drains_mixed_tasks() {
     timeout(Duration::from_secs(5), async {
         let (release, wait) = oneshot::channel();
         let service = Shutdown(Some(release));
