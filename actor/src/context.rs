@@ -99,6 +99,14 @@ impl Metrics {
 pub type Commit<S> =
     Box<dyn for<'a, 'b> FnOnce(&'a mut S, &'b Context<S>) -> BoxFuture<'a, ()> + Send + 'static>;
 
+/// Box a service update for [`Context::spawn_commit`].
+/// Only the service borrow may be captured by the returned future.
+pub fn commit<S: RuntimedService>(
+    update: impl for<'a, 'b> FnOnce(&'a mut S, &'b Context<S>) -> BoxFuture<'a, ()> + Send + 'static,
+) -> Commit<S> {
+    Box::new(update)
+}
+
 type Tasks<S> = <<S as RuntimedService>::Runtime as Runtime>::Spawner<Option<Commit<S>>>;
 type Handle<S> = <Tasks<S> as Spawner<Option<Commit<S>>>>::TaskHandle;
 
@@ -235,7 +243,7 @@ where
 
     /// Execute concurrently and apply the result on the service loop.
     /// Awaiting inside the commit delays subsequent handlers and commits.
-    pub fn spawn_with_commit<F, T, C>(&mut self, task: F, commit: C) -> Handle<S>
+    pub fn spawn_with_commit<F, T, C>(&mut self, task: F, callback: C) -> Handle<S>
     where
         F: Future<Output = T> + Send + 'static,
         T: Send + 'static,
@@ -243,8 +251,7 @@ where
     {
         self.spawn_commit(async move {
             let result = task.await;
-            let update: Commit<S> = Box::new(move |service, ctx| commit(service, ctx, result));
-            update
+            commit(move |service, ctx| callback(service, ctx, result))
         })
     }
 

@@ -158,7 +158,7 @@ The task loads a value while the service keeps handling messages.
 The service loop then runs the commit to update `service.value`.
 
 ```rust
-use serviceless::{service, Commit, Context, Service};
+use serviceless::{commit, service, Context, Service};
 
 struct Cache { value: u64 }
 #[service]
@@ -169,10 +169,9 @@ async fn load_value() -> u64 { 42 }
 fn refresh(ctx: &mut Context<Cache>) {
     ctx.spawn_commit(async {
         let value = load_value().await;
-        let commit: Commit<Cache> = Box::new(move |service, _| {
+        commit(move |service: &mut Cache, _| {
             Box::pin(async move { service.value = value })
-        });
-        commit
+        })
     });
 }
 ```

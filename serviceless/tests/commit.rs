@@ -1,7 +1,8 @@
 use async_trait::async_trait;
 use serviceless::{
+    commit,
     runtime::{OneshotReceiver, TaskHandle},
-    Commit, Context, Envelope, Handler, Message, Metadata, Service, TokioRuntime,
+    Context, Envelope, Handler, Message, Metadata, Service, TokioRuntime,
 };
 use std::{cell::Cell, time::Duration};
 use tokio::{sync::oneshot, time::timeout};
@@ -93,12 +94,11 @@ async fn ready_commits_share_turns_with_mail() {
         let mut ctx = context(&service);
         for _ in 0..12 {
             let handle = ctx.spawn_commit(async {
-                let commit: Commit<Counter> = Box::new(|service, _| {
+                commit::<Counter>(|service, _| {
                     Box::pin(async move {
                         service.0.set(service.0.get() + 1);
                     })
-                });
-                commit
+                })
             });
             while !handle.is_finished() {
                 tokio::task::yield_now().await;
