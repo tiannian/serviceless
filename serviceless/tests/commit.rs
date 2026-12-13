@@ -46,12 +46,14 @@ impl Handler<Start> for Counter {
         self.0.set(1);
         ctx.spawn_with_commit(
             async move { work.await.unwrap() },
-            move |service, view, result| {
+            move |service, ctx, result| {
+                let addr = ctx.addr();
+                let publisher = ctx.publish_handle();
                 Box::pin(async move {
                     entered.send(()).unwrap();
                     release.await.unwrap();
-                    assert!(!view.addr().is_stop());
-                    let _ = view.publish_handle();
+                    assert!(!addr.is_stop());
+                    drop(publisher);
                     service.0.set(service.0.get() + result);
                 })
             },
@@ -158,11 +160,12 @@ async fn shutdown_releases_queued_calls_and_drains_mixed_tasks() {
                 assert!(queued.recv().await.is_err());
                 wait.await
             },
-            move |service, view, result| {
+            move |service, ctx, result| {
+                let addr = ctx.addr();
                 Box::pin(async move {
                     result.unwrap();
                     assert!(service.0.is_none());
-                    assert!(view.addr().is_stop());
+                    assert!(addr.is_stop());
                     signal.send(()).unwrap();
                 })
             },

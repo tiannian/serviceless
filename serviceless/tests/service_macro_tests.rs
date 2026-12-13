@@ -139,10 +139,11 @@ fn derived_message_topic_and_route_keep_explicit_storage() {
 async fn commits_use_selected_runtime() {
     let mut ctx = Context::new(&ConfiguredService);
     let (tx, rx) = tokio::sync::oneshot::channel();
-    ctx.spawn_with_commit(async { 42 }, move |_, view, result| {
+    ctx.spawn_with_commit(async { 42 }, move |_, ctx, result| {
+        let addr = ctx.addr();
         Box::pin(async move {
             tx.send(result).unwrap();
-            view.addr().close_service();
+            addr.close_service();
         })
     });
     let (_, run) = ctx.run(ConfiguredService);

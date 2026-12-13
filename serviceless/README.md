@@ -178,11 +178,17 @@ impl Handler<AddLater> for Totals {
                 tokio::task::yield_now().await;
                 value
             },
-            move |service, _view, result| Box::pin(async move {
-                service.pending -= 1;
-                service.total += result;
-                let _ = reply.send(service.total);
-            }),
+            move |service, ctx, result| {
+                let addr = ctx.addr();
+                Box::pin(async move {
+                    service.pending -= 1;
+                    service.total += result;
+                    let _ = reply.send(service.total);
+                    if service.pending == 0 {
+                        addr.close_service();
+                    }
+                })
+            },
         );
     }
 }
@@ -195,7 +201,6 @@ async fn main() {
     let (reply, result) = tokio::sync::oneshot::channel();
     addr.send(AddLater(42, reply)).unwrap();
     assert_eq!(result.await.unwrap(), 42);
-    addr.close_service();
     task.await.unwrap();
 }
 ```
@@ -205,8 +210,10 @@ Use `ctx.spawn_commit(async move { ... })` when the task constructs a boxed
 order can differ from submission order. A cancelled or panicked task produces
 no commit. Return a `Result` to handle execution errors in the commit.
 
-The read-only `&CommitContext<Self>` exposes `addr()` and `publish_handle()`.
-It cannot spawn managed tasks. Awaiting a reply from the same service inside
+The callback receives `&Context<Self>` only while constructing the future.
+Call `ctx.addr()` or `ctx.publish_handle()` before `async move` and move the
+owned handles into the future. Only the service borrow can enter the future.
+The shared context reference cannot spawn managed tasks. Awaiting a reply from the same service inside
 a commit or handler can deadlock the loop. All managed tasks share one runtime spawner.
 `ctx.spawner()` returns `&mut ContextSpawner<Self>` with `spawn`, `spawn_blocking`,
 `len` and `is_empty`. The count and pending task gauge include commit producers.
