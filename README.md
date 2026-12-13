@@ -3,7 +3,7 @@
 Serviceless is a small async actor library for Rust. A service processes typed messages through
 one mailbox, supports async handlers and lifecycle hooks, and can publish topic events.
 
-Use `ctx.spawner().spawn_with_commit` to run work concurrently and apply its result on the service loop.
+Use `ctx.spawn_with_commit` to run work concurrently and apply its result on the service loop.
 See [Prepare, execute and commit](serviceless/README.md#prepare-execute-and-commit) for an example and shutdown semantics.
 
 ## Crates

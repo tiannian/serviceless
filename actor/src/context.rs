@@ -88,10 +88,10 @@ impl Metrics {
 /// ```
 ///
 /// ```compile_fail
-/// use serviceless_actor::{Commit, RuntimedService, ServiceSpawner};
+/// use serviceless_actor::{Commit, RuntimedService};
 /// fn nested<S: RuntimedService>() -> Commit<S> {
 ///     Box::new(|_, ctx| {
-///         ctx.spawner().spawn(async {});
+///         ctx.spawn(async {});
 ///         Box::pin(async {})
 ///     })
 /// }
@@ -107,7 +107,14 @@ type Inbox<S> = Select<
     <S as RuntimedService>::Stream,
 >;
 
-/// Context to run service
+/// Context to run service. Only the service loop can join managed tasks.
+///
+/// ```compile_fail
+/// use serviceless_actor::{Context, RuntimedService, runtime::Spawner};
+/// fn take_result<S: RuntimedService>(ctx: &mut Context<S>) {
+///     ctx.tasks.try_join_next();
+/// }
+/// ```
 pub struct Context<S>
 where
     S: RuntimedService,
@@ -201,12 +208,54 @@ where
     }
 
     fn update_pending(&self) {
-        self.metrics.pending_tasks.set(self.tasks.len() as i64);
+        self.metrics.pending_tasks.set(self.pending_tasks() as i64);
     }
 
-    /// Import [`crate::ServiceSpawner`] to schedule managed tasks. Only the loop joins them.
-    pub fn spawner(&mut self) -> &mut impl crate::ServiceSpawner<S, TaskHandle = Handle<S>> {
-        &mut self.tasks
+    /// Number of managed tasks awaiting collection, including commit producers.
+    pub fn pending_tasks(&self) -> usize {
+        self.tasks.len()
+    }
+
+    /// Run asynchronous work without a commit.
+    pub fn spawn<F: Future<Output = ()> + Send + 'static>(&mut self, task: F) -> Handle<S> {
+        let handle = self.tasks.spawn(task.map(|()| None));
+        self.update_pending();
+        handle
+    }
+
+    /// Run blocking work without a commit.
+    pub fn spawn_blocking<F: FnOnce() + Send + 'static>(&mut self, task: F) -> Handle<S> {
+        let handle = self.tasks.spawn_blocking(move || {
+            task();
+            None
+        });
+        self.update_pending();
+        handle
+    }
+
+    /// Execute concurrently and apply the result on the service loop.
+    /// Awaiting inside the commit delays subsequent handlers and commits.
+    pub fn spawn_with_commit<F, T, C>(&mut self, task: F, commit: C) -> Handle<S>
+    where
+        F: Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+        C: for<'a, 'b> FnOnce(&'a mut S, &'b Context<S>, T) -> BoxFuture<'a, ()> + Send + 'static,
+    {
+        self.spawn_commit(async move {
+            let result = task.await;
+            let update: Commit<S> = Box::new(move |service, ctx| commit(service, ctx, result));
+            update
+        })
+    }
+
+    /// Spawn a task that constructs its own commit. Failed joins yield no update.
+    pub fn spawn_commit<F: Future<Output = Commit<S>> + Send + 'static>(
+        &mut self,
+        task: F,
+    ) -> Handle<S> {
+        let handle = self.tasks.spawn(task.map(Some));
+        self.update_pending();
+        handle
     }
 
     fn inbox(&mut self) -> &mut Inbox<S> {

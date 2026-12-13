@@ -160,7 +160,7 @@ commit with exclusive access to the service, just like a handler.
 
 ```rust
 use async_trait::async_trait;
-use serviceless::{service, Context, Handler, Message, Service, ServiceSpawner};
+use serviceless::{service, Context, Handler, Message, Service};
 
 struct Totals { pending: usize, total: u64 }
 #[service]
@@ -173,7 +173,7 @@ impl Message for AddLater { type Result = (); }
 impl Handler<AddLater> for Totals {
     async fn handle(&mut self, AddLater(value, reply): AddLater, ctx: &mut Context<Self>) {
         self.pending += 1;
-        ctx.spawner().spawn_with_commit(
+        ctx.spawn_with_commit(
             async move {
                 tokio::task::yield_now().await;
                 value
@@ -205,7 +205,7 @@ async fn main() {
 }
 ```
 
-Use `ctx.spawner().spawn_commit(async move { ... })` when the task constructs a boxed
+Use `ctx.spawn_commit(async move { ... })` when the task constructs a boxed
 `Commit<Self>` directly. Both methods return a runtime task handle. Completion
 order can differ from submission order. A cancelled or panicked task produces
 no commit. Return a `Result` to handle execution errors in the commit.
@@ -215,8 +215,10 @@ Call `ctx.addr()` or `ctx.publish_handle()` before `async move` and move the
 owned handles into the future. Only the service borrow can enter the future.
 The shared context reference cannot spawn managed tasks. Awaiting a reply from the same service inside
 a commit or handler can deadlock the loop. All managed tasks share one runtime spawner.
-Import `serviceless::ServiceSpawner` to call `spawn`, `spawn_blocking`, `spawn_commit`,
-`spawn_with_commit`, `len` and `is_empty` on `ctx.spawner()`. The count and pending task gauge include commit producers.
+Call `ctx.spawn()`, `ctx.spawn_blocking()`, `ctx.spawn_commit()` or
+`ctx.spawn_with_commit()` directly. Migrate `ctx.spawner().spawn(task)` to
+`ctx.spawn(task)`. Use `ctx.pending_tasks()` for the count and compare it
+with zero to check for an empty task set. The gauge includes commit producers.
 Only the service loop joins tasks, so callers cannot accidentally discard commits.
 Replace manual joins with `spawn_with_commit` to process a result on the service.
 Commits do not increment message counters.

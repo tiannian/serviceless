@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use serviceless::{
     runtime::{OneshotReceiver, TaskHandle},
-    Commit, Context, Envelope, Handler, Message, Metadata, Service, ServiceSpawner, TokioRuntime,
+    Commit, Context, Envelope, Handler, Message, Metadata, Service, TokioRuntime,
 };
 use std::{cell::Cell, time::Duration};
 use tokio::{sync::oneshot, time::timeout};
@@ -44,7 +44,7 @@ impl Message for Start {
 impl Handler<Start> for Counter {
     async fn handle(&mut self, Start(work, entered, release): Start, ctx: &mut Context<Self>) {
         self.0.set(1);
-        ctx.spawner().spawn_with_commit(
+        ctx.spawn_with_commit(
             async move { work.await.unwrap() },
             move |service, ctx, result| {
                 let addr = ctx.addr();
@@ -92,7 +92,7 @@ async fn ready_commits_share_turns_with_mail() {
         let service = Counter(Cell::new(0));
         let mut ctx = context(&service);
         for _ in 0..12 {
-            let handle = ctx.spawner().spawn_commit(async {
+            let handle = ctx.spawn_commit(async {
                 let commit: Commit<Counter> = Box::new(|service, _| {
                     Box::pin(async move {
                         service.0.set(service.0.get() + 1);
@@ -104,9 +104,9 @@ async fn ready_commits_share_turns_with_mail() {
                 tokio::task::yield_now().await;
             }
         }
-        ctx.spawner().spawn(async {});
-        ctx.spawner().spawn_blocking(|| {});
-        assert_eq!(ctx.spawner().len(), 14);
+        ctx.spawn(async {});
+        ctx.spawn_blocking(|| {});
+        assert_eq!(ctx.pending_tasks(), 14);
         let (addr, run) = ctx.run(service);
         let read = addr.call(Read);
         tokio::pin!(read);
@@ -136,8 +136,7 @@ impl Service for Shutdown {
     }
     async fn stopped(&mut self, ctx: &mut Context<Self>) {
         self.0.take().unwrap().send(()).unwrap();
-        ctx.spawner()
-            .spawn_with_commit(async {}, |_, _, _| Box::pin(async {}));
+        ctx.spawn_with_commit(async {}, |_, _, _| Box::pin(async {}));
     }
 }
 
@@ -149,14 +148,14 @@ async fn shutdown_releases_queued_calls_and_drains_mixed_tasks() {
         let mut ctx = Context::new(&service);
         let (done, completed) = oneshot::channel();
         let (signal, notified) = oneshot::channel();
-        ctx.spawner().spawn(async move {
+        ctx.spawn(async move {
             notified.await.unwrap();
             done.send(()).unwrap();
         });
         let addr = ctx.addr();
         addr.close_service();
         let queued = addr.call_raw(Read).unwrap();
-        ctx.spawner().spawn_with_commit(
+        ctx.spawn_with_commit(
             async move {
                 assert!(queued.recv().await.is_err());
                 wait.await
@@ -171,8 +170,7 @@ async fn shutdown_releases_queued_calls_and_drains_mixed_tasks() {
                 })
             },
         );
-        ctx.spawner()
-            .spawn_with_commit(std::future::pending::<()>(), |_, _, _| panic!("aborted"))
+        ctx.spawn_with_commit(std::future::pending::<()>(), |_, _, _| panic!("aborted"))
             .abort();
         let (_, run) = ctx.run(service);
         run.await;
